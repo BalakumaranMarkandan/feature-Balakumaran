@@ -42,8 +42,19 @@ class ProjectRunnerService:
         # Maps repo_name -> list of asyncio.Queue for streaming logs to websockets
         self.log_queues: Dict[str, List[asyncio.Queue]] = {}
 
+    def get_active_workspace_path(self, repo_name: str) -> Optional[Path]:
+        run = self.runs.get(repo_name)
+        if run and run.get("workspace_lease"):
+            return Path(run["workspace_lease"].name)
+        return None
+
     def get_run_dir(self, repo_name: str) -> Path:
-        project_dir = app_config.workspace_directory / repo_name
+        # Use active workspace if available, else fallback to old logic (though we should avoid using get_run_dir now)
+        active_path = self.get_active_workspace_path(repo_name)
+        if active_path:
+            project_dir = active_path
+        else:
+            project_dir = app_config.project_root / ".cache" / repo_name
         return self.find_run_directory(project_dir)
 
     def find_run_directory(self, project_dir: Path) -> Path:
@@ -385,7 +396,7 @@ class ProjectRunnerService:
                 self.add_log(repo_name, f"[DB Config Warning] Could not sanitize {filename}: {e}")
 
     def _runtime_overlay_dir(self, repo_name: str) -> Path:
-        return app_config.workspace_directory / ".runtime_overrides" / repo_name
+        return app_config.project_root / ".cache" / ".runtime_overrides" / repo_name
 
     def _ensure_backup(self, repo_name: str, original_path: Path, run_dir: Path) -> Optional[Path]:
         run = self.runs.get(repo_name)
@@ -671,13 +682,19 @@ class ProjectRunnerService:
             await asyncio.sleep(1)
         return False
 
-    async def start_project(self, repo_name: str):
+    async def start_project(self, repo_name: str, session_id: str = "default_session"):
         """Starts the project lifecycle asynchronously in the background."""
         # 1. Stop any currently running instance
         if repo_name in self.runs and self.runs[repo_name]["status"] in ["STARTING", "RUNNING"]:
             await self.stop_project(repo_name)
 
-        run_dir = self.get_run_dir(repo_name)
+        from app.services.workspace_manager import workspace_manager
+        workspace_lease = workspace_manager.lease_workspace(session_id, repo_name)
+        run_dir = Path(workspace_lease.name)
+        
+        # We need to find the actual build directory inside the leased workspace
+        run_dir = self.find_run_directory(run_dir)
+        
         if not run_dir.exists():
             self.runs[repo_name] = {
                 "status": "FAILED",
@@ -708,6 +725,7 @@ class ProjectRunnerService:
             "error_reason": None,
             "process": None,
             "runtime_backups": [],
+            "workspace_lease": workspace_lease,
             "runtime_overlay_dir": None
         }
 
@@ -1173,6 +1191,15 @@ class ProjectRunnerService:
                 self.add_log(repo_name, f"Error terminating proxy process tree: {str(e)}")
 
         self._restore_runtime_overrides(repo_name)
+        
+        lease = run.get("workspace_lease")
+        if lease:
+            try:
+                lease.cleanup()
+            except Exception as e:
+                print(f"Failed to cleanup lease: {e}")
+            run["workspace_lease"] = None
+            
         run["status"] = "STOPPED"
         run["process"] = None
         run["proxy_process"] = None

@@ -13,32 +13,14 @@ class UITestCaseService:
     def __init__(self):
         self.templates_dir = Path(__file__).parent.parent / "templates"
         self.env = Environment(loader=FileSystemLoader(str(self.templates_dir)))
-        self.reports_dir = app_config.workspace_directory / "reports"
+        self.reports_dir = app_config.project_root / ".cache" / "reports"
 
-    def _get_project_data(self, project_id: str):
-        cache_file = app_config.workspace_directory / "analysis_cache.json"
-
-        if cache_file.exists():
-            try:
-                cache = json.loads(cache_file.read_text())
-                if cache and project_id in cache:
-                    return cache[project_id]
-                if cache:
-                    for k, v in cache.items():
-                        if project_id in k:
-                            return v
-            except Exception:
-                pass
-                
-        last_analysis_file = app_config.workspace_directory / "reports" / "last_analysis.json"
-        if last_analysis_file.exists():
-            try:
-                data = json.loads(last_analysis_file.read_text())
-                if data and (data.get("repoUrl") == project_id or project_id in data.get("repoUrl", "")):
-                    return data
-            except Exception:
-                pass
-                
+    def _get_project_data(self, project_id: str, session_id: str = "default_session"):
+        from app.services.remote_cache_service import remote_cache_service
+        repo_name = project_id.split('/')[-1].replace(".git", "") if "/" in project_id else project_id
+        data = remote_cache_service.load_report(session_id, repo_name, "last_analysis.json")
+        if data:
+            return data
         raise Exception(f"No analysis data found for {project_id}. Please run repository analysis first.")
 
     def _extract_ui_code(self, repo_path: Path, is_java: bool) -> str:
@@ -96,9 +78,9 @@ class UITestCaseService:
             
         return "\n\n".join(code_chunks[:25]) # Limit to top 25 UI files to fit in prompt
 
-    def generate_ui_test_cases(self, project_id: str, api_key: str, model_name: str) -> str:
+    def generate_ui_test_cases(self, project_id: str, api_key: str, model_name: str, session_id: str = "default_session") -> str:
         print(f"\n========== STARTING UI TEST CASE GENERATION ==========")
-        project_data = self._get_project_data(project_id)
+        project_data = self._get_project_data(project_id, session_id)
         repo_url = project_data.get("repoUrl", project_id)
         project_name = repo_url.split("/")[-1].replace(".git", "") if "/" in repo_url else "Analyzed Project"
         project_type = project_data.get("projectType", "Java")

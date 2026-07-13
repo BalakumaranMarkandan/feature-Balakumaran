@@ -11,33 +11,11 @@ class BrdService:
         self.templates_dir = Path(__file__).parent.parent / "templates"
         self.env = Environment(loader=FileSystemLoader(str(self.templates_dir)))
 
-    def generate_brd_pdf(self, repo_url: str) -> bytes:
-        # Load analysis data from cache
-        cache_file = app_config.workspace_directory / "analysis_cache.json"
+    def generate_brd_pdf(self, repo_url: str, session_id: str = "default_session") -> bytes:
+        from app.services.remote_cache_service import remote_cache_service
         
-        # If we don't have the exact cache key, we can try to find the last analysis for this repo
-        cache_data = None
-        if cache_file.exists():
-            try:
-                cache = json.loads(cache_file.read_text())
-                # Try to find a cache entry matching the repo URL
-                for key, data in cache.items():
-                    if data.get("repoUrl") == repo_url:
-                        cache_data = data
-                        break
-            except Exception:
-                pass
-                
-        # Fallback to last_analysis.json
-        if not cache_data:
-            last_analysis_file = Path("last_analysis.json")
-            if last_analysis_file.exists():
-                try:
-                    data = json.loads(last_analysis_file.read_text())
-                    if data.get("repoUrl") == repo_url:
-                        cache_data = data
-                except Exception:
-                    pass
+        repo_name = repo_url.split('/')[-1]
+        cache_data = remote_cache_service.load_report(session_id, repo_name, "last_analysis.json")
 
         if not cache_data:
             raise Exception("No analysis data found for this repository.")

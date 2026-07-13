@@ -13,32 +13,14 @@ class APITestCaseService:
     def __init__(self):
         self.templates_dir = Path(__file__).parent.parent / "templates"
         self.env = Environment(loader=FileSystemLoader(str(self.templates_dir)))
-        self.reports_dir = app_config.workspace_directory / "reports"
+        self.reports_dir = app_config.project_root / ".cache" / "reports"
 
-    def _get_project_data(self, project_id: str):
-        cache_file = app_config.workspace_directory / "analysis_cache.json"
-
-        if cache_file.exists():
-            try:
-                cache = json.loads(cache_file.read_text())
-                if cache and project_id in cache:
-                    return cache[project_id]
-                if cache:
-                    for k, v in cache.items():
-                        if project_id in k:
-                            return v
-            except Exception:
-                pass
-                
-        last_analysis_file = app_config.workspace_directory / "reports" / "last_analysis.json"
-        if last_analysis_file.exists():
-            try:
-                data = json.loads(last_analysis_file.read_text())
-                if data and (data.get("repoUrl") == project_id or project_id in data.get("repoUrl", "")):
-                    return data
-            except Exception:
-                pass
-                
+    def _get_project_data(self, project_id: str, session_id: str = "default_session"):
+        from app.services.remote_cache_service import remote_cache_service
+        repo_name = project_id.split('/')[-1].replace(".git", "") if "/" in project_id else project_id
+        data = remote_cache_service.load_report(session_id, repo_name, "last_analysis.json")
+        if data:
+            return data
         raise Exception(f"No analysis data found for {project_id}. Please run repository analysis first.")
 
     def _extract_controller_code(self, repo_path: Path, project_type: str) -> str:
@@ -68,8 +50,8 @@ class APITestCaseService:
                         pass
         return "\n\n".join(code_chunks[:20]) # Limit to top 20 files
 
-    def generate_api_test_cases(self, project_id: str, api_key: str, model_name: str) -> str:
-        project_data = self._get_project_data(project_id)
+    def generate_api_test_cases(self, project_id: str, api_key: str, model_name: str, session_id: str = "default_session") -> str:
+        project_data = self._get_project_data(project_id, session_id)
         repo_url = project_data.get("repoUrl", project_id)
         project_name = repo_url.split("/")[-1].replace(".git", "") if "/" in repo_url else "Analyzed Project"
         project_type = project_data.get("projectType", "Java")
@@ -87,14 +69,11 @@ class APITestCaseService:
         if html_path.exists():
             return str(html_path)
         
-        repo_path = app_config.workspace_directory / project_name
-        if not repo_path.exists():
-             # fallback for local folder analysis
-             repo_path = Path(repo_url) if os.path.isabs(repo_url) else repo_path
-
+        from app.services.workspace_manager import workspace_manager
         code_context = ""
-        if repo_path.exists():
-            code_context = self._extract_controller_code(repo_path, project_type)
+        with workspace_manager.get_workspace(session_id, project_name, repo_url) as repo_path:
+            if repo_path.exists():
+                code_context = self._extract_controller_code(repo_path, project_type) if hasattr(self, '_extract_controller_code') else self._extract_ui_code(repo_path, project_type)
 
         if not code_context:
             code_context = "No explicit controller code found, generate generic test cases based on typical architecture for this framework."

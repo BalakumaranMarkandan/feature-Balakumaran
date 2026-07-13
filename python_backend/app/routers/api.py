@@ -3,7 +3,7 @@ import re
 import json
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
-from fastapi import APIRouter, Response, BackgroundTasks, WebSocket, WebSocketDisconnect, Request
+from fastapi import APIRouter, Response, BackgroundTasks, WebSocket, WebSocketDisconnect, Request, Depends
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 import httpx
@@ -31,6 +31,9 @@ import subprocess
 
 router = APIRouter()
 PREVIEW_PROXY_PREFIX = "/api/run/preview"
+
+def get_session_id(request: Request) -> str:
+    return getattr(request.state, "session_id", "default_session")
 
 
 def get_backend_origin(request: Request) -> str:
@@ -85,22 +88,19 @@ def rewrite_html_preview_assets(html: str, proxy_prefix: str) -> str:
 
     return html
 
+from app.services.remote_cache_service import remote_cache_service
+
 def get_reports_dir():
-    reports = app_config.workspace_directory / "reports"
-    reports.mkdir(exist_ok=True)
+    # Only used for temporary local generation if needed, but we prefer remote cache
+    reports = Path("/tmp/testex_reports")
+    reports.mkdir(exist_ok=True, parents=True)
     return reports
 
-def save_report_to_file(filename: str, data: dict):
-    file_path = get_reports_dir() / filename
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump(data, f)
+def save_report_to_file(filename: str, data: dict, session_id: str, repo_name: str):
+    remote_cache_service.save_report(session_id, repo_name, filename, data)
 
-def load_report_from_file(filename: str) -> dict:
-    file_path = get_reports_dir() / filename
-    if file_path.exists():
-        with open(file_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return None
+def load_report_from_file(filename: str, session_id: str, repo_name: str) -> dict:
+    return remote_cache_service.load_report(session_id, repo_name, filename)
 
 @router.get("/status")
 async def get_status():
@@ -115,29 +115,36 @@ async def validate_repo(request: ValidateRepoRequest):
     return analysis_service.validate_repository(request.repoUrl, request.patToken)
 
 @router.post("/analyze", response_model=AnalysisResponse)
-async def analyze(request: AnalyzeRequest):
+async def analyze(request: AnalyzeRequest, session_id: str = Depends(get_session_id)):
     if request.provider:
         app_config.ai_provider = request.provider
         
     response = analysis_service.analyze_repository(
         request.repoUrl, 
+        session_id,
         request.apiKey, 
         request.modelName, 
         request.githubToken, 
         request.localPath
     )
-    save_report_to_file("last_analysis.json", response.model_dump())
+    repo_name = request.repoUrl.split('/')[-1]
+    if repo_name.endswith(".git"):
+        repo_name = repo_name[:-4]
+    save_report_to_file("last_analysis.json", response.model_dump(), session_id, repo_name)
     return response
 
 from fastapi.responses import Response
 from app.services.brd_service import brd_service
 
 @router.get("/brd/download/{reportId:path}")
-async def download_brd(reportId: str):
+async def download_brd(reportId: str, session_id: str = Depends(get_session_id)):
     try:
-        # reportId can be a URL or a simple name, depending on what the frontend passes
-        pdf_bytes = brd_service.generate_brd_pdf(reportId)
-        return Response(content=pdf_bytes, media_type="application/pdf", headers={"Content-Disposition": f"attachment; filename=BRD_{reportId.split('/')[-1]}.pdf"})
+        pdf_bytes = brd_service.generate_brd(reportId, session_id=session_id)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="BRD_{reportId}.pdf"'}
+        )
     except Exception as e:
         from fastapi import HTTPException
         raise HTTPException(status_code=400, detail=str(e))
@@ -146,9 +153,9 @@ from app.services.api_test_case_service import api_test_case_service
 from fastapi.responses import FileResponse
 
 @router.get("/reports/api-test-cases/download/{repo_url:path}")
-async def download_api_test_cases(repo_url: str):
+async def download_api_test_cases(repo_url: str, session_id: str = Depends(get_session_id)):
     try:
-        html_file = api_test_case_service.generate_api_test_cases(repo_url, None, None)
+        html_file = api_test_case_service.generate_api_test_cases(repo_url, None, None, session_id=session_id)
         filename = f"api-functional-test-scope-{repo_url.split('/')[-1]}.html"
         return FileResponse(path=html_file, media_type="text/html", filename=filename, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
     except Exception as e:
@@ -156,20 +163,15 @@ async def download_api_test_cases(repo_url: str):
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.get("/workflow/status/{repo_name}")
-async def get_workflow_status(repo_name: str):
+async def get_workflow_status(repo_name: str, session_id: str = Depends(get_session_id)):
     analysis_completed = False
     runner_completed = False
 
     try:
-        from app.config import app_config
-        import json
-        cache_file = app_config.workspace_directory / "analysis_cache.json"
-        if cache_file.exists():
-            cache = json.loads(cache_file.read_text())
-            for key, cached_data in cache.items():
-                if repo_name in key and cached_data.get("fullBrdReport"):
-                    analysis_completed = True
-                    break
+        from app.services.remote_cache_service import remote_cache_service
+        data = remote_cache_service.load_report(session_id, repo_name, "last_analysis.json")
+        if data and data.get("fullBrdReport"):
+            analysis_completed = True
     except Exception:
         pass
 
@@ -198,7 +200,7 @@ async def download_ui_test_cases(projectId: str):
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/migrate", response_model=TaskResponse)
-async def migrate(request: MigrateRequest):
+async def migrate(request: MigrateRequest, session_id: str = Depends(get_session_id)):
     if request.provider:
         app_config.ai_provider = request.provider
         
@@ -207,18 +209,19 @@ async def migrate(request: MigrateRequest):
         request.targetVersion,
         request.apiKey,
         request.modelName,
-        request.provider
+        request.provider,
+        session_id
     )
     return TaskResponse(task_id=task.id, status="PENDING")
 
 @router.get("/migrate/status/{task_id}")
-async def migrate_status(task_id: str):
+async def migrate_status(task_id: str, session_id: str = Depends(get_session_id)):
     task_result = AsyncResult(task_id)
     if task_result.state == 'PENDING':
         return {"status": "PENDING"}
     elif task_result.state == 'SUCCESS':
         result = task_result.result
-        save_report_to_file("last_migration.json", result)
+        save_report_to_file("last_migration.json", result, session_id, "global")
         return {"status": "SUCCESS", "result": result}
     elif task_result.state == 'FAILURE':
         return {"status": "FAILURE", "error": str(task_result.info)}
@@ -226,39 +229,40 @@ async def migrate_status(task_id: str):
         return {"status": task_result.state}
 
 @router.post("/system/run-ui-tests/{repo_name}")
-async def system_run_ui_tests(repo_name: str):
-    project_dir = app_config.workspace_directory / repo_name
-    if not project_dir.exists():
-        return JSONResponse(status_code=404, content={"message": "Project directory not found"})
+async def system_run_ui_tests(repo_name: str, session_id: str = Depends(get_session_id)):
+    with get_project_dir_context(session_id, repo_name) as project_dir:
+        if not project_dir.exists():
+            return JSONResponse(status_code=404, content={"message": "Project directory not found"})
     
-    try:
-        import os
-        from app.services.project_runner_service import project_runner_service
-        env = os.environ.copy()
+        try:
+            import os
+            from app.services.project_runner_service import project_runner_service
+            env = os.environ.copy()
         
-        # Inject the correct base URL if the project is running
-        if repo_name in project_runner_service.runs and project_runner_service.runs[repo_name].get("status") in ("RUNNING", "RUNNING_API"):
-            port = project_runner_service.runs[repo_name].get("port")
-            preferred_path = project_runner_service.runs[repo_name].get("preferred_preview_path")
-            if port:
-                base_url = f"http://127.0.0.1:{port}"
-                if preferred_path:
-                    base_url = base_url.rstrip("/") + "/" + preferred_path.lstrip("/")
-                env["BASE_URL"] = base_url
-                env["PLAYWRIGHT_BASE_URL"] = base_url
+            # Inject the correct base URL if the project is running
+            if repo_name in project_runner_service.runs and project_runner_service.runs[repo_name].get("status") in ("RUNNING", "RUNNING_API"):
+                port = project_runner_service.runs[repo_name].get("port")
+                preferred_path = project_runner_service.runs[repo_name].get("preferred_preview_path")
+                if port:
+                    base_url = f"http://127.0.0.1:{port}"
+                    if preferred_path:
+                        base_url = base_url.rstrip("/") + "/" + preferred_path.lstrip("/")
+                    env["BASE_URL"] = base_url
+                    env["PLAYWRIGHT_BASE_URL"] = base_url
 
-        # Run playwright tests in headed mode in a new visible console window.
-        # Use cmd /k so the window stays open to show errors (e.g. if the app is not running).
-        subprocess.Popen(
-            ["cmd.exe", "/k", "npm install --prefer-offline && npx playwright test --headed"],
-            cwd=str(project_dir),
-            env=env,
-            creationflags=subprocess.CREATE_NEW_CONSOLE
-        )
-        return {"status": "success", "message": "UI tests triggered in headed mode"}
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"message": str(e)})
+            # Run playwright tests in headed mode in a new visible console window.
+            # Use cmd /k so the window stays open to show errors (e.g. if the app is not running).
+            subprocess.Popen(
+                ["cmd.exe", "/k", "npm install --prefer-offline && npx playwright test --headed"],
+                cwd=str(project_dir),
+                env=env,
+                creationflags=subprocess.CREATE_NEW_CONSOLE
+            )
+            return {"status": "success", "message": "UI tests triggered in headed mode"}
+        except Exception as e:
+            return JSONResponse(status_code=500, content={"message": str(e)})
 
+@router.post("/chat", response_model=ChatResponse)
 @router.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest):
     if request.provider:
@@ -311,19 +315,19 @@ async def chat(request: ChatRequest):
         return ChatResponse(errorMessage=str(e))
 
 @router.post("/convert", response_model=ConversionResponse)
-async def convert(request: ConvertRequest):
+async def convert(request: ConvertRequest, session_id: str = Depends(get_session_id)):
     if request.provider:
         app_config.ai_provider = request.provider
         
     response = code_conversion_service.convert_files(request.files, request.apiKey, request.modelName)
     if response.success:
-        save_report_to_file("last_conversion.json", response.model_dump())
+        save_report_to_file("last_conversion.json", response.model_dump(), session_id, "global")
     return response
 
 @router.get("/report/migration")
-async def report_migration():
+async def report_migration(session_id: str = Depends(get_session_id)):
     try:
-        migration_data = load_report_from_file("last_migration.json")
+        migration_data = load_report_from_file("last_migration.json", session_id, "global")
         if not migration_data:
             return JSONResponse(status_code=404, content={"error": "No migration report found. Please run a migration first."})
         
@@ -339,9 +343,9 @@ async def report_migration():
         return JSONResponse(status_code=500, content={"error": str(e)})
 
 @router.get("/report/conversion")
-async def report_conversion():
+async def report_conversion(session_id: str = Depends(get_session_id)):
     try:
-        conversion_data = load_report_from_file("last_conversion.json")
+        conversion_data = load_report_from_file("last_conversion.json", session_id, "global")
         if not conversion_data:
             return JSONResponse(status_code=404, content={"error": "No conversion report found. Please run a code conversion first."})
         
@@ -357,25 +361,19 @@ async def report_conversion():
         return JSONResponse(status_code=500, content={"error": str(e)})
 
 @router.get("/download/python")
-async def download_python():
+async def download_python(session_id: str = Depends(get_session_id)):
     try:
-        reports_dir = get_reports_dir()
-        conversion_file = reports_dir / "last_conversion.json"
+        conversion_data = load_report_from_file("last_conversion.json", session_id, "global")
         
-        if not conversion_file.exists():
+        if not conversion_data:
             return JSONResponse(status_code=400, content={"error": "No converted code found."})
             
-        with open(conversion_file, "r", encoding="utf-8") as f:
-            conversion_data = json.load(f)
-            # Create a mock ConversionResponse from the dict
-            converted_files = [ConvertedFile(**cf) for cf in conversion_data.get("convertedFiles", [])]
+        converted_files = [ConvertedFile(**cf) for cf in conversion_data.get("convertedFiles", [])]
             
         analysis_data = None
-        analysis_file = reports_dir / "last_analysis.json"
-        if analysis_file.exists():
-            with open(analysis_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                analysis_data = AnalysisResponse(**data)
+        analysis_dict = load_report_from_file("last_analysis.json", session_id, "global")
+        if analysis_dict:
+            analysis_data = AnalysisResponse(**analysis_dict)
                 
         zip_bytes = code_conversion_service.package_python_zip(converted_files, analysis_data)
         
@@ -387,98 +385,112 @@ async def download_python():
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
 
+from app.services.workspace_manager import workspace_manager
+from contextlib import contextmanager
+
+@contextmanager
+def get_project_dir_context(session_id: str, repo_name: str, github_url: str = None):
+    active_path = project_runner_service.get_active_workspace_path(repo_name)
+    if active_path:
+        yield active_path
+    else:
+        with workspace_manager.get_workspace(session_id, repo_name, github_url) as project_dir:
+            yield project_dir
+
 @router.get("/repositories/{repositoryId}/tree")
-async def get_repository_tree(repositoryId: str):
-    project_dir = app_config.workspace_directory / repositoryId
-    print(f"DEBUG: get_repository_tree called with {repositoryId}. Checking {project_dir}. exists() = {project_dir.exists()}")
-    if not project_dir.exists():
-        return JSONResponse(status_code=404, content={"error": "Repository not found in workspace"})
+async def get_repository_tree(repositoryId: str, session_id: str = Depends(get_session_id)):
+    with get_project_dir_context(session_id, repositoryId) as project_dir:
+        print(f"DEBUG: get_repository_tree called with {repositoryId}. Checking {project_dir}. exists() = {project_dir.exists()}")
+        if not project_dir.exists():
+            return JSONResponse(status_code=404, content={"error": "Repository not found in workspace"})
 
-    def build_tree(dir_path):
-        tree = []
-        try:
-            for entry in sorted(os.scandir(dir_path), key=lambda e: (not e.is_dir(), e.name)):
-                if entry.name in [".git", "target", "node_modules", ".idea", ".vscode", "build", "__pycache__", ".venv", "venv", ".next", "dist"]:
-                    continue
+        def build_tree(dir_path):
+            tree = []
+            try:
+                for entry in sorted(os.scandir(dir_path), key=lambda e: (not e.is_dir(), e.name)):
+                    if entry.name in [".git", "target", "node_modules", ".idea", ".vscode", "build", "__pycache__", ".venv", "venv", ".next", "dist"]:
+                        continue
                 
-                rel_path = str(Path(entry.path).relative_to(project_dir)).replace("\\", "/")
-                item = {"name": entry.name, "path": rel_path}
-                if entry.is_dir():
-                    item["type"] = "folder"
-                    item["children"] = build_tree(entry.path)
-                else:
-                    item["type"] = "file"
-                    item["extension"] = Path(entry.name).suffix.lstrip('.')
-                tree.append(item)
-        except Exception:
-            pass
-        return tree
+                    rel_path = str(Path(entry.path).relative_to(project_dir)).replace("\\", "/")
+                    item = {"name": entry.name, "path": rel_path}
+                    if entry.is_dir():
+                        item["type"] = "folder"
+                        item["children"] = build_tree(entry.path)
+                    else:
+                        item["type"] = "file"
+                        item["extension"] = Path(entry.name).suffix.lstrip('.')
+                    tree.append(item)
+            except Exception:
+                pass
+            return tree
 
-    return {"repositoryName": repositoryId, "nodes": build_tree(project_dir)}
+        return {"repositoryName": repositoryId, "nodes": build_tree(project_dir)}
 
 @router.get("/repositories/{repositoryId}/files/content")
-async def get_repository_file_content(repositoryId: str, path: str):
-    project_dir = app_config.workspace_directory / repositoryId
-    if not project_dir.exists():
-        return JSONResponse(status_code=404, content={"error": "Repository not found"})
+@router.get("/repositories/{repositoryId}/files/content")
+async def get_repository_file_content(repositoryId: str, path: str, session_id: str = Depends(get_session_id)):
+    with get_project_dir_context(session_id, repositoryId) as project_dir:
+        if not project_dir.exists():
+            return JSONResponse(status_code=404, content={"error": "Repository not found"})
 
-    full_path = (project_dir / path).resolve()
+        full_path = (project_dir / path).resolve()
     
-    # Path traversal protection
-    try:
-        full_path.relative_to(project_dir.resolve())
-    except ValueError:
-        return JSONResponse(status_code=403, content={"error": "Access denied"})
+        # Path traversal protection
+        try:
+            full_path.relative_to(project_dir.resolve())
+        except ValueError:
+            return JSONResponse(status_code=403, content={"error": "Access denied"})
 
-    if not full_path.exists():
-        return JSONResponse(status_code=404, content={"error": "File not found"})
+        if not full_path.exists():
+            return JSONResponse(status_code=404, content={"error": "File not found"})
 
-    extension = full_path.suffix.lstrip('.')
+        extension = full_path.suffix.lstrip('.')
     
-    # Detect binary files
-    is_binary = False
-    try:
-        with open(full_path, "rb") as f:
-            sample = f.read(4096)
-        if b"\x00" in sample:
+        # Detect binary files
+        is_binary = False
+        try:
+            with open(full_path, "rb") as f:
+                sample = f.read(4096)
+            if b"\x00" in sample:
+                is_binary = True
+        except Exception:
             is_binary = True
-    except Exception:
-        is_binary = True
         
-    binary_exts = {'png', 'jpg', 'jpeg', 'gif', 'ico', 'pdf', 'zip', 'tar', 'gz', 'jar', 'war', 'class', 'exe', 'dll', 'so', 'dylib'}
-    if extension.lower() in binary_exts:
-        is_binary = True
+        binary_exts = {'png', 'jpg', 'jpeg', 'gif', 'ico', 'pdf', 'zip', 'tar', 'gz', 'jar', 'war', 'class', 'exe', 'dll', 'so', 'dylib'}
+        if extension.lower() in binary_exts:
+            is_binary = True
 
-    if is_binary:
-        return {
-            "name": full_path.name,
-            "path": path,
-            "extension": extension,
-            "language": extension,
-            "content": "",
-            "previewSupported": False
-        }
+        if is_binary:
+            return {
+                "name": full_path.name,
+                "path": path,
+                "extension": extension,
+                "language": extension,
+                "content": "",
+                "previewSupported": False
+            }
 
-    try:
-        content = full_path.read_text(encoding='utf-8', errors='replace')
-        return {
-            "name": full_path.name,
-            "path": path,
-            "extension": extension,
-            "language": extension,
-            "content": content,
-            "previewSupported": True
-        }
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"error": f"Error reading file: {e}"})
+        try:
+            content = full_path.read_text(encoding='utf-8', errors='replace')
+            return {
+                "name": full_path.name,
+                "path": path,
+                "extension": extension,
+                "language": extension,
+                "content": content,
+                "previewSupported": True
+            }
+        except Exception as e:
+            return JSONResponse(status_code=500, content={"error": f"Error reading file: {e}"})
 
+# Execution Module
 # Execution Module
 execution_log_queues = {}
 execution_logs_history = {}
 execution_results = {}
 
 @router.post("/repository/{repo_name}/run/{version}")
-async def run_repository(repo_name: str, version: str):
+async def run_repository(repo_name: str, version: str, background_tasks: BackgroundTasks, session_id: str = Depends(get_session_id)):
     key = f"{repo_name}_{version}"
     execution_log_queues[key] = []
     execution_logs_history[key] = []
@@ -497,7 +509,7 @@ async def run_repository(repo_name: str, version: str):
             for q in execution_log_queues.get(key, []):
                 q.put_nowait(line)
                 
-        result = await execution_service.execute_repository(repo_name, version, on_log)
+        result = await execution_service.execute_repository(repo_name, version, on_log, session_id=session_id)
         result["logs"] = "".join(execution_logs_history[key])
         execution_results[key] = result
         
@@ -563,26 +575,20 @@ async def execution_logs_ws(websocket: WebSocket, repo_name: str, version: str):
 from app.services.project_runner_service import project_runner_service
 
 @router.post("/run/start", response_model=RunStatusResponse)
-async def start_project(request: RunStartRequest, http_request: Request):
+async def start_project(request: RunStartRequest, http_request: Request, session_id: str = Depends(get_session_id)):
     # Guard: Check if Repository Analysis is complete
     analysis_completed = False
     try:
-        from app.config import app_config
-        import json
-        cache_file = app_config.workspace_directory / "analysis_cache.json"
-        if cache_file.exists():
-            cache = json.loads(cache_file.read_text())
-            for key, cached_data in cache.items():
-                if request.repoName in key and cached_data.get("fullBrdReport"):
-                    analysis_completed = True
-                    break
+        from app.services.remote_cache_service import remote_cache_service
+        data = remote_cache_service.load_report(session_id, request.repoName, "last_analysis.json")
+        if data and data.get("fullBrdReport"):
+            analysis_completed = True
     except Exception:
         pass
         
     if not analysis_completed:
         return JSONResponse(status_code=403, content={"error": "Repository Analysis must be completed before running the project."})
-
-    await project_runner_service.start_project(request.repoName)
+    await project_runner_service.start_project(request.repoName, session_id=session_id)
     return attach_preview_url(project_runner_service.get_status(request.repoName), http_request, request.repoName)
 
 @router.post("/run/stop", response_model=RunStatusResponse)
@@ -729,64 +735,67 @@ async def run_playwright_tests(repo_name: str):
         return JSONResponse(status_code=500, content={"message": str(e)})
 
 @router.get("/playwright/{repo_name}/status")
-async def playwright_status(repo_name: str):
+async def playwright_status(repo_name: str, session_id: str = Depends(get_session_id)):
     """Return Playwright detection status and cached test results for a migrated project."""
-    project_dir = app_config.workspace_directory / repo_name
-    status = playwright_service.get_status(repo_name, project_dir)
-    # Make htmlReportUrl absolute so frontend can open it directly
-    if status.get("htmlReportUrl") and status["htmlReportUrl"].startswith("/api/"):
-        pass  # already relative — frontend will prepend the API base URL
-    return JSONResponse(content=status)
+    with get_project_dir_context(session_id, repo_name) as project_dir:
+        status = playwright_service.get_status(repo_name, project_dir)
+        # Make htmlReportUrl absolute so frontend can open it directly
+        if status.get("htmlReportUrl") and status["htmlReportUrl"].startswith("/api/"):
+            pass  # already relative — frontend will prepend the API base URL
+        return JSONResponse(content=status)
 
 
 @router.post("/playwright/{repo_name}/run")
-async def playwright_run(repo_name: str, background_tasks: BackgroundTasks):
+@router.post("/playwright/{repo_name}/run")
+async def playwright_run(repo_name: str, background_tasks: BackgroundTasks, session_id: str = Depends(get_session_id)):
     """Kick off Playwright tests for the migrated project in the background."""
-    project_dir = app_config.workspace_directory / repo_name
-    if not project_dir.exists():
-        return JSONResponse(
-            status_code=404,
-            content={"error": f"Project '{repo_name}' not found in workspace."}
-        )
+    with get_project_dir_context(session_id, repo_name) as project_dir:
+        if not project_dir.exists():
+            return JSONResponse(
+                status_code=404,
+                content={"error": f"Project '{repo_name}' not found in workspace."}
+            )
 
-    # Instead of failing fast, we check detection. If it's false, we know run_playwright_tests will auto-generate it.
-    detection = playwright_service.detect_playwright(project_dir)
+        # Instead of failing fast, we check detection. If it's false, we know run_playwright_tests will auto-generate it.
+        detection = playwright_service.detect_playwright(project_dir)
 
-    # Mark as RUNNING immediately so UI can show spinner
-    playwright_service._results[repo_name] = {**detection, "status": "RUNNING"}
+        # Mark as RUNNING immediately so UI can show spinner
+        playwright_service._results[repo_name] = {**detection, "status": "RUNNING"}
 
-    # Run tests in the background (non-blocking)
-    async def _run():
-        await playwright_service.run_playwright_tests(repo_name, project_dir)
+        # Run tests in the background (non-blocking)
+        async def _run():
+            await playwright_service.run_playwright_tests(repo_name, project_dir)
 
-    background_tasks.add_task(_run)
-    return JSONResponse(content={**detection, "status": "RUNNING"})
+        background_tasks.add_task(_run)
+        return JSONResponse(content={**detection, "status": "RUNNING"})
 
 @router.get("/playwright/{repo_name}/report/{file_path:path}")
-async def playwright_report(repo_name: str, file_path: str):
+@router.get("/playwright/{repo_name}/report/{file_path:path}")
+async def playwright_report(repo_name: str, file_path: str, session_id: str = Depends(get_session_id)):
     """Serve the Playwright HTML report static files."""
-    project_dir = app_config.workspace_directory / repo_name
-    report_dir = project_dir / "playwright-report"
+    with get_project_dir_context(session_id, repo_name) as project_dir:
+        report_dir = project_dir / "playwright-report"
 
-    if not report_dir.exists():
-        return JSONResponse(status_code=404, content={"error": "Playwright HTML report not found. Run tests first."})
+        if not report_dir.exists():
+            return JSONResponse(status_code=404, content={"error": "Playwright HTML report not found. Run tests first."})
 
-    # Sanitize path to prevent directory traversal
-    safe_path = Path(file_path).name if "/" not in file_path else file_path
-    full_path = (report_dir / file_path).resolve()
+        # Sanitize path to prevent directory traversal
+        safe_path = Path(file_path).name if "/" not in file_path else file_path
+        full_path = (report_dir / file_path).resolve()
 
-    # Ensure resolved path is still inside report_dir
-    try:
-        full_path.relative_to(report_dir.resolve())
-    except ValueError:
-        return JSONResponse(status_code=403, content={"error": "Access denied."})
+        # Ensure resolved path is still inside report_dir
+        try:
+            full_path.relative_to(report_dir.resolve())
+        except ValueError:
+            return JSONResponse(status_code=403, content={"error": "Access denied."})
 
-    if not full_path.exists():
-        return JSONResponse(status_code=404, content={"error": f"File not found: {file_path}"})
+        if not full_path.exists():
+            return JSONResponse(status_code=404, content={"error": f"File not found: {file_path}"})
 
-    return FileResponse(str(full_path))
+        return FileResponse(str(full_path))
 
 
+# ── New Playwright Endpoints matching exact user request ────────────────
 # ── New Playwright Endpoints matching exact user request ────────────────
 @router.get("/migration/{id}/playwright/status")
 async def get_migration_playwright_status(id: str):
@@ -803,23 +812,25 @@ async def get_migration_playwright_results(id: str):
     return await playwright_status(repo_name=id)
 
 @router.get("/migration/{id}/playwright/report/download")
-async def download_migration_playwright_report(id: str):
-    project_dir = app_config.workspace_directory / id
-    report_dir = project_dir / "playwright-report"
+async def download_migration_playwright_report(id: str, session_id: str = Depends(get_session_id)):
+    with get_project_dir_context(session_id, id) as project_dir:
+        report_dir = project_dir / "playwright-report"
     
-    if not report_dir.exists():
-        return JSONResponse(status_code=404, content={"error": "Playwright HTML report not found. Run tests first."})
+        if not report_dir.exists():
+            return JSONResponse(status_code=404, content={"error": "Playwright HTML report not found. Run tests first."})
         
-    import shutil
-    zip_path = project_dir / f"{id}_playwright_report.zip"
-    shutil.make_archive(str(zip_path).replace(".zip", ""), 'zip', str(report_dir))
+        import shutil
+        zip_path = project_dir / f"{id}_playwright_report.zip"
+        shutil.make_archive(str(zip_path).replace(".zip", ""), 'zip', str(report_dir))
     
-    return FileResponse(path=zip_path, filename=f"{id}_playwright_report.zip", media_type="application/zip")
+        return FileResponse(path=zip_path, filename=f"{id}_playwright_report.zip", media_type="application/zip")
 
 @router.get("/migration/{id}/playwright/testcases")
-async def get_migration_playwright_testcases(id: str):
+@router.get("/migration/{id}/playwright/testcases")
+async def get_migration_playwright_testcases(id: str, session_id: str = Depends(get_session_id)):
     # Optional endpoint: extract testcases from results if needed, or just return status
-    res = playwright_service.get_status(id, app_config.workspace_directory / id)
+    with get_project_dir_context(session_id, id) as project_dir:
+        res = playwright_service.get_status(id, project_dir)
     return JSONResponse(content={"testcases": [], "total": res.get("totalTests", 0)})
 
 # ── Selenium Testing Endpoints ──────────────────────────────────────────
@@ -827,72 +838,76 @@ from app.services.selenium_service import SeleniumService
 selenium_service = SeleniumService()
 
 @router.get("/migration/{id}/selenium/status")
-async def get_migration_selenium_status(id: str):
-    project_dir = app_config.workspace_directory / id
-    status = selenium_service.get_status(id, project_dir)
-    return JSONResponse(content=status)
+async def get_migration_selenium_status(id: str, session_id: str = Depends(get_session_id)):
+    with get_project_dir_context(session_id, id) as project_dir:
+        status = selenium_service.get_status(id, project_dir)
+        return JSONResponse(content=status)
 
 @router.post("/migration/{id}/selenium/run")
-async def run_migration_selenium(id: str, background_tasks: BackgroundTasks):
-    project_dir = app_config.workspace_directory / id
-    if not project_dir.exists():
-        return JSONResponse(
-            status_code=404,
-            content={"error": f"Project '{id}' not found in workspace."}
-        )
+@router.post("/migration/{id}/selenium/run")
+async def run_migration_selenium(id: str, background_tasks: BackgroundTasks, session_id: str = Depends(get_session_id)):
+    with get_project_dir_context(session_id, id) as project_dir:
+        if not project_dir.exists():
+            return JSONResponse(
+                status_code=404,
+                content={"error": f"Project '{id}' not found in workspace."}
+            )
 
-    detection = selenium_service.detect_selenium(project_dir)
-    selenium_service._results[id] = {**detection, "status": "RUNNING"}
+        detection = selenium_service.detect_selenium(project_dir)
+        selenium_service._results[id] = {**detection, "status": "RUNNING"}
 
-    async def _run():
-        await selenium_service.run_selenium_tests(id, project_dir)
+        async def _run():
+            await selenium_service.run_selenium_tests(id, project_dir)
 
-    background_tasks.add_task(_run)
-    return JSONResponse(content={**detection, "status": "RUNNING"})
+        background_tasks.add_task(_run)
+        return JSONResponse(content={**detection, "status": "RUNNING"})
 
+@router.get("/migration/{id}/selenium/report")
 @router.get("/migration/{id}/selenium/report")
 async def get_migration_selenium_report_index(id: str):
     from fastapi.responses import RedirectResponse
     return RedirectResponse(url=f"/api/migration/{id}/selenium/report/allure-report/index.html")
 
 @router.get("/migration/{id}/selenium/report/download")
-async def download_migration_selenium_report(id: str):
-    project_dir = app_config.workspace_directory / id
-    report_dir = project_dir / "selenium-report" / "allure-report"
+async def download_migration_selenium_report(id: str, session_id: str = Depends(get_session_id)):
+    with get_project_dir_context(session_id, id) as project_dir:
+        report_dir = project_dir / "selenium-report" / "allure-report"
     
-    if not report_dir.exists():
-        # Fallback if allure hasn't generated but maybe report.html exists
-        report_dir = project_dir / "selenium-report"
         if not report_dir.exists():
-            return JSONResponse(status_code=404, content={"error": "Selenium report not found. Run tests first."})
+            # Fallback if allure hasn't generated but maybe report.html exists
+            report_dir = project_dir / "selenium-report"
+            if not report_dir.exists():
+                return JSONResponse(status_code=404, content={"error": "Selenium report not found. Run tests first."})
             
-    import shutil
-    zip_path = project_dir / f"{id}_selenium_report.zip"
-    shutil.make_archive(str(zip_path).replace(".zip", ""), 'zip', str(report_dir))
+        import shutil
+        zip_path = project_dir / f"{id}_selenium_report.zip"
+        shutil.make_archive(str(zip_path).replace(".zip", ""), 'zip', str(report_dir))
     
-    return FileResponse(path=zip_path, filename=f"{id}_selenium_report.zip", media_type="application/zip")
+        return FileResponse(path=zip_path, filename=f"{id}_selenium_report.zip", media_type="application/zip")
 
 @router.get("/migration/{repo_name}/selenium/report/{file_path:path}")
-async def get_selenium_report_file(repo_name: str, file_path: str):
+@router.get("/migration/{repo_name}/selenium/report/{file_path:path}")
+async def get_selenium_report_file(repo_name: str, file_path: str, session_id: str = Depends(get_session_id)):
     import mimetypes
-    project_dir = app_config.workspace_directory / repo_name
-    report_dir = project_dir / "selenium-report"
+    with get_project_dir_context(session_id, repo_name) as project_dir:
+        report_dir = project_dir / "selenium-report"
     
-    if not report_dir or not report_dir.exists():
-        return HTMLResponse("<h1>Report not found. Please run the Selenium tests first.</h1>")
+        if not report_dir or not report_dir.exists():
+            return HTMLResponse("<h1>Report not found. Please run the Selenium tests first.</h1>")
     
-    if not file_path:
-        file_path = "allure-report/index.html"
+        if not file_path:
+            file_path = "allure-report/index.html"
         
-    full_path = report_dir / file_path
-    if full_path.exists() and full_path.is_file():
-        mt, _ = mimetypes.guess_type(str(full_path))
-        if not mt:
-            mt = "application/octet-stream"
-        return FileResponse(full_path, media_type=mt)
-    return HTMLResponse(f"<h1>File not found: {file_path}</h1>", status_code=404)
+        full_path = report_dir / file_path
+        if full_path.exists() and full_path.is_file():
+            mt, _ = mimetypes.guess_type(str(full_path))
+            if not mt:
+                mt = "application/octet-stream"
+            return FileResponse(full_path, media_type=mt)
+        return HTMLResponse(f"<h1>File not found: {file_path}</h1>", status_code=404)
 
 
+@router.websocket("/ws/run/logs/{repo_name}")
 @router.websocket("/ws/run/logs/{repo_name}")
 async def run_project_logs_ws(websocket: WebSocket, repo_name: str):
     await websocket.accept()
@@ -932,27 +947,28 @@ async def get_playwright_report_index(repo_name: str):
     return RedirectResponse(url=f"/api/migration/{repo_name}/playwright/report/index.html")
 
 @router.get("/migration/{repo_name}/playwright/report/{file_path:path}")
-async def get_playwright_report_file(repo_name: str, file_path: str):
+async def get_playwright_report_file(repo_name: str, file_path: str, session_id: str = Depends(get_session_id)):
     from app.services.playwright_service import playwright_service
     from app.config import app_config
-    project_dir = app_config.workspace_directory / repo_name
+    with get_project_dir_context(session_id, repo_name) as project_dir:
     
-    report_dir = playwright_service.get_report_dir(repo_name, project_dir)
-    if not report_dir or not report_dir.exists():
-        return HTMLResponse("<h1>Report not found. Please run the Playwright tests first.</h1>")
+        report_dir = playwright_service.get_report_dir(repo_name, project_dir)
+        if not report_dir or not report_dir.exists():
+            return HTMLResponse("<h1>Report not found. Please run the Playwright tests first.</h1>")
     
-    if not file_path:
-        file_path = "index.html"
+        if not file_path:
+            file_path = "index.html"
         
-    full_path = report_dir / file_path
-    if full_path.exists() and full_path.is_file():
-        mt, _ = mimetypes.guess_type(str(full_path))
-        if not mt:
-            mt = "application/octet-stream"
-        return FileResponse(full_path, media_type=mt)
-    return HTMLResponse(f"<h1>File not found: {file_path}</h1>", status_code=404)
+        full_path = report_dir / file_path
+        if full_path.exists() and full_path.is_file():
+            mt, _ = mimetypes.guess_type(str(full_path))
+            if not mt:
+                mt = "application/octet-stream"
+            return FileResponse(full_path, media_type=mt)
+        return HTMLResponse(f"<h1>File not found: {file_path}</h1>", status_code=404)
 
 
+@router.post("/system/run-ui-tests")
 @router.post("/system/run-ui-tests")
 async def run_ui_tests(background_tasks: BackgroundTasks):
     def _run_tests():

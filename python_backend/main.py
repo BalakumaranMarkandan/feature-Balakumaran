@@ -13,6 +13,26 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+import uuid
+from starlette.middleware.base import BaseHTTPMiddleware
+from fastapi import Request
+
+class SessionMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        session_id = request.cookies.get("testex_session")
+        if not session_id:
+            session_id = str(uuid.uuid4())
+        
+        request.state.session_id = session_id
+        response = await call_next(request)
+        
+        if not request.cookies.get("testex_session"):
+            response.set_cookie(key="testex_session", value=session_id, httponly=True)
+            
+        return response
+
+app.add_middleware(SessionMiddleware)
+
 app.include_router(api.router, prefix="/api")
 app.include_router(api_keys.router)
 
