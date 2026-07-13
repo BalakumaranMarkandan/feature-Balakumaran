@@ -11,10 +11,10 @@ from app.services.rag_service import rag_service
 class AnalysisService:
     SKIP_DIRS = {".git", "target", "build", "node_modules", ".idea", ".vscode", ".mvn", "__pycache__", "test", "tests"}
     CONFIG_EXTENSIONS = {".xml", ".gradle", ".kts", ".properties", ".yml", ".yaml"}
-    MAX_CONTEXT_CHARS = 1000
-    MAX_CONFIG_FILE_BYTES = 1000
-    MAX_JAVA_SCAN_BYTES = 1000
-    MAX_FILES_PER_CATEGORY = 20
+    MAX_CONTEXT_CHARS = 3000
+    MAX_CONFIG_FILE_BYTES = 3000
+    MAX_JAVA_SCAN_BYTES = 3000
+    MAX_FILES_PER_CATEGORY = 40
     BATCH_SIZE = 12
     MAX_IMPORTS = 100
     MAX_JAVA_FILES = 200
@@ -39,9 +39,8 @@ class AnalysisService:
                 
             api_url = f"https://api.github.com/repos/{owner}/{repo}"
             headers = {}
-            token_to_use = pat_token.strip() if pat_token else os.getenv("GITHUB_TOKEN", "")
-            if token_to_use:
-                headers["Authorization"] = f"Bearer {token_to_use}"
+            if pat_token:
+                headers["Authorization"] = f"Bearer {pat_token}"
                 
             with httpx.Client() as client:
                 response = client.get(api_url, headers=headers, timeout=10.0)
@@ -99,45 +98,50 @@ class AnalysisService:
                 "message": f"Failed to validate repository: {str(e)}"
             }
 
-    def analyze_repository(self, repo_url: str, session_id: str, api_key: str, model_name: str, github_token: str = None, local_path: str = None) -> AnalysisResponse:
+    def analyze_repository(self, repo_url: str, api_key: str, model_name: str, github_token: str = None, local_path: str = None) -> AnalysisResponse:
         try:
-            repo_name = repo_url.split('/')[-1]
-            if repo_name.endswith(".git"):
-                repo_name = repo_name[:-4]
-
-            from app.services.workspace_manager import workspace_manager
-            with workspace_manager.get_workspace(session_id, repo_name, repo_url, github_token) as clone_dir:
-                commit_hash = "unknown"
+            clone_dir = self.clone_repository(repo_url, github_token, local_path)
+            commit_hash = "unknown"
+            try:
+                commit_hash = Repo(clone_dir).head.commit.hexsha
+            except Exception:
+                pass
+                
+            cache_file = app_config.workspace_directory / "analysis_cache.json"
+            cache_key = f"{repo_url}_{commit_hash}_analyze"
+            if cache_file.exists():
                 try:
-                    commit_hash = Repo(clone_dir).head.commit.hexsha
+                    import json
+                    cache = json.loads(cache_file.read_text())
+                    if cache_key in cache:
+                        cached_data = cache[cache_key]
+                        # Only use cache if it has fullBrdReport (skip stale entries)
+                        if cached_data.get("fullBrdReport"):
+                            return AnalysisResponse(**cached_data)
                 except Exception:
                     pass
-                    
-                # Save the workspace to remote cache so that Project Runner can use it even if Migration is skipped
-                from app.services.remote_cache_service import remote_cache_service
-                remote_cache_service.save_workspace(session_id, repo_name, str(clone_dir))
 
-                project_type = self.detect_project_type(clone_dir)
-                is_java = project_type.lower() == "java"
-                
-                build_dir = clone_dir
-                if is_java and not (build_dir / "pom.xml").exists() and not (build_dir / "build.gradle").exists() and not (build_dir / "build.gradle.kts").exists():
-                    sub_dir = self.find_build_file_directory(clone_dir)
-                    if sub_dir:
-                        build_dir = sub_dir
-                
-                current_java_version = self.detect_java_version(build_dir)
-                dependencies = []
-                framework_versions = {}
-                self.parse_dependencies_and_frameworks(build_dir, dependencies, framework_versions)
+            project_type = self.detect_project_type(clone_dir)
+            is_java = project_type.lower() == "java"
+            
+            build_dir = clone_dir
+            if is_java and not (build_dir / "pom.xml").exists() and not (build_dir / "build.gradle").exists() and not (build_dir / "build.gradle.kts").exists():
+                sub_dir = self.find_build_file_directory(clone_dir)
+                if sub_dir:
+                    build_dir = sub_dir
+            
+            current_java_version = self.detect_java_version(build_dir)
+            dependencies = []
+            framework_versions = {}
+            self.parse_dependencies_and_frameworks(build_dir, dependencies, framework_versions)
 
-                # Comprehensive detection
-                project_info = self.detect_comprehensive_project_info(build_dir, clone_dir)
-                deprecated_apis = self.detect_deprecated_apis(build_dir)
-                
-                context_notes = []
-                context_parts = []
-                self.collect_project_context(build_dir, clone_dir, context_parts, context_notes)
+            # Comprehensive detection
+            project_info = self.detect_comprehensive_project_info(build_dir, clone_dir)
+            deprecated_apis = self.detect_deprecated_apis(build_dir)
+            
+            context_notes = []
+            context_parts = []
+            self.collect_project_context(build_dir, clone_dir, context_parts, context_notes)
             project_context = "".join(context_parts)
             
             # Rule-based migration recommendation
@@ -457,6 +461,44 @@ class AnalysisService:
                 if len(java_imports) >= self.MAX_IMPORTS:
                     return True
         return False
+
+    def clone_repository(self, repo_url: str, github_token: str = None, local_path: str = None) -> Path:
+        if local_path and local_path.strip():
+            # Treat the local path as the repository directory
+            return Path(local_path.strip())
+
+        repo_name = repo_url.split('/')[-1]
+        if repo_name.endswith(".git"):
+            repo_name = repo_name[:-4]
+            
+        clone_dir = app_config.workspace_directory / repo_name
+        
+        # Inject token into clone URL if provided
+        clone_url = repo_url
+        if github_token and github_token.strip() and "github.com" in repo_url:
+            clean_url = repo_url.replace("https://", "").replace("http://", "")
+            clone_url = f"https://{github_token.strip()}@{clean_url}"
+
+        if clone_dir.exists():
+            try:
+                repo = Repo(clone_dir)
+                repo.git.reset('--hard')
+                repo.git.clean('-fd')
+                
+                # Update remote URL in case token changed
+                if 'origin' in repo.remotes:
+                    repo.remotes.origin.set_url(clone_url)
+                    repo.remotes.origin.pull()
+                return clone_dir
+            except Exception:
+                shutil.rmtree(clone_dir, ignore_errors=True)
+                if clone_dir.exists():
+                    import subprocess
+                    subprocess.run(["cmd", "/c", "rmdir", "/s", "/q", str(clone_dir)], shell=True)
+                
+        if not clone_dir.exists() or not list(clone_dir.iterdir()):
+            Repo.clone_from(clone_url, clone_dir, depth=1)
+        return clone_dir
 
     def detect_project_type(self, repo_dir: Path) -> str:
         ext_counts = {}

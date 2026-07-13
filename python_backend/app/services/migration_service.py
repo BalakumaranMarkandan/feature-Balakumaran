@@ -9,16 +9,21 @@ from app.services.build_validation_service import build_validation_service
 from app.ai.ai_factory import AIFactory
 
 class MigrationService:
-    def migrate_repository(self, repo_url: str, target_version: str, api_key: str, model_name: str, session_id: str = "default_session") -> MigrationResponse:
+    def migrate_repository(self, repo_url: str, target_version: str, api_key: str, model_name: str) -> MigrationResponse:
         try:
             repo_name = repo_url.split('/')[-1]
             if repo_name.endswith(".git"):
                 repo_name = repo_name[:-4]
             
-            from app.services.workspace_manager import workspace_manager
-            workspace_ctx = workspace_manager.get_workspace(session_id, repo_name, repo_url)
-            project_dir = workspace_ctx.__enter__()
-            
+            project_dir = app_config.workspace_directory / repo_name
+            if not project_dir.exists():
+                return MigrationResponse(
+                    success=False,
+                    targetVersion=target_version,
+                    buildStatus="Failed",
+                    errorMessage="Project directory not found. Run analysis first."
+                )
+
             # Find actual build dir (handles monorepos)
             build_dir = project_dir
             if not (build_dir / "pom.xml").exists() and not (build_dir / "build.gradle").exists() and not (build_dir / "build.gradle.kts").exists():
@@ -102,9 +107,6 @@ Here is the diff:
                     detailed_report = f"Failed to generate detailed report: {e}"
 
             # Prepare the response
-            from app.services.remote_cache_service import remote_cache_service
-            remote_cache_service.save_workspace(session_id, repo_name, str(project_dir))
-
             return MigrationResponse(
                 success=success,
                 targetVersion=target_version,
@@ -126,9 +128,6 @@ Here is the diff:
                 buildStatus="Failed",
                 errorMessage=str(e)
             )
-        finally:
-            if 'workspace_ctx' in locals():
-                workspace_ctx.__exit__(None, None, None)
 
     def run_maven_migration(self, project_dir: Path, target_version: str, output_log: list) -> bool:
         is_windows = os.name == 'nt'

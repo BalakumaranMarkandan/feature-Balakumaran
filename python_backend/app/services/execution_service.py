@@ -10,6 +10,27 @@ class ExecutionService:
     def __init__(self):
         self.active_executions: Dict[str, asyncio.subprocess.Process] = {}
 
+    def prepare_original_workspace(self, repo_name: str) -> Path:
+        migrated_dir = app_config.workspace_directory / repo_name
+        original_dir = app_config.workspace_directory / f"{repo_name}_original"
+        
+        if not original_dir.exists():
+            original_dir.mkdir(parents=True, exist_ok=True)
+            # Use git archive to extract the original state (HEAD) from the migrated repo
+            try:
+                subprocess.run(
+                    f"git archive HEAD | tar -x -C {original_dir.absolute()}",
+                    cwd=str(migrated_dir),
+                    shell=True,
+                    check=True
+                )
+            except Exception as e:
+                print(f"Error extracting original repository: {e}")
+                # Fallback: copy everything if git archive fails, but this might include migrated changes if not committed
+                # So we reset first? No, we don't want to lose uncommitted changes.
+                pass
+                
+        return original_dir
 
     def find_build_dir(self, base_dir: Path) -> Path:
         if (base_dir / "pom.xml").exists() or (base_dir / "build.gradle").exists() or (base_dir / "build.gradle.kts").exists():

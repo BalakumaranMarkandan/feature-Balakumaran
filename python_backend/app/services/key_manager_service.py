@@ -7,9 +7,7 @@ from app.config import app_config
 
 class KeyManagerService:
     def __init__(self):
-        config_dir = app_config.project_root / ".cache"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        self.storage_file = config_dir / "api_keys.json"
+        self.storage_file = app_config.workspace_directory / "api_keys.json"
         self._secret = b"ai_provider_secret_key_2026"
         self._ensure_storage()
         

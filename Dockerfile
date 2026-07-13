@@ -5,6 +5,8 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 ENV JAVA_HOME=/usr/lib/jvm/default-java
+ENV MAVEN_OPTS="-Xmx256m"
+ENV GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx256m"
 
 # Set the working directory
 WORKDIR /app

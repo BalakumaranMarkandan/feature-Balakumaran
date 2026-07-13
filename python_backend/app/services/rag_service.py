@@ -15,12 +15,9 @@ class RagService:
         self.metadata = []
         
         self.knowledge_dir = app_config.project_root / "knowledge_base"
+        self.index_path = app_config.workspace_directory / "faiss_index.bin"
+        self.meta_path = app_config.workspace_directory / "metadata.json"
         
-        cache_dir = app_config.project_root / ".cache" / "rag"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        
-        self.index_path = cache_dir / "faiss_index.bin"
-        self.meta_path = cache_dir / "metadata.json"
         # self.initialize_rag()
         
     def chunk_markdown(self, file_path):
